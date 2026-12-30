@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "emoji": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs",
+        "--default-repo=~/emoji",
+        "--data-dir=${PLUGIN_DATA}",
+        "--rules-file=${PLUGIN_ROOT}/rules/AGENTS.md"
+      ]
+    }
+  }
+}
