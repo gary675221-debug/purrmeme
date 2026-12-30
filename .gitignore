@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.data/
+.install-manifest.json
+*.tmp
+*.bak.*
+*.corrupt.*
+.DS_Store
+Thumbs.db
+desktop.ini
