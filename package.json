@@ -1,0 +1,28 @@
+{
+  "name": "purrmeme",
+  "version": "1.17.0",
+  "private": false,
+  "type": "module",
+  "description": "PurrMeme (cat-emoji): Cross-platform multi-pack sticker & emoji battle plugin for Antigravity Desktop",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gary675221-debug/purrmeme.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test",
+    "install:plugin": "node scripts/install.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
