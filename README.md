@@ -4,7 +4,7 @@
 
 A cross-platform local multi-pack sticker & emoji-battle plugin for **Antigravity Desktop** (supports **Windows / macOS / Linux**).
 
-> **🎨 Official Companion Sticker Packs**: This repository contains plugin code only (MIT License) and ships no sticker images. It mounts any local sticker folder—get started right away with the official lightweight repository 👉 **[purrmeme-packs](https://github.com/gary675221-debug/purrmeme-packs)** (6 packs / 145 WebP stickers at 320–400px).
+> **🎨 Official Companion Sticker Packs**: This repository contains plugin code only (MIT License) and ships no sticker images. It mounts any local sticker folder—get started right away with the official lightweight repository 👉 **[purrmeme-packs](https://github.com/slatewind/purrmeme-packs)** (6 packs / 145 WebP stickers at 320–400px).
 
 ---
 
@@ -26,10 +26,10 @@ A cross-platform local multi-pack sticker & emoji-battle plugin for **Antigravit
 
 ### Option A: Prebuilt Release Archive (Fastest, no `npm install`)
 
-1. Download and extract the latest `purrmeme-v*.zip` from [Releases](https://github.com/gary675221-debug/purrmeme/releases).
+1. Download and extract the latest `purrmeme-v*.zip` from [Releases](https://github.com/slatewind/purrmeme/releases).
 2. Clone the official sticker packs (or prepare any local image folder):
-   - **macOS / Linux**: `git clone https://github.com/gary675221-debug/purrmeme-packs.git ~/emoji`
-   - **Windows PowerShell**: `git clone https://github.com/gary675221-debug/purrmeme-packs.git "$HOME\emoji"`
+   - **macOS / Linux**: `git clone https://github.com/slatewind/purrmeme-packs.git ~/emoji`
+   - **Windows PowerShell**: `git clone https://github.com/slatewind/purrmeme-packs.git "$HOME\emoji"`
 3. Run the installer inside the extracted folder:
    - **macOS / Linux**: `node scripts/install.mjs --repo ~/emoji`
    - **Windows PowerShell**: `node scripts/install.mjs --repo "$HOME\emoji"`
@@ -40,8 +40,8 @@ A cross-platform local multi-pack sticker & emoji-battle plugin for **Antigravit
 
 ```bash
 # 1. Clone the companion sticker packs and plugin source
-git clone https://github.com/gary675221-debug/purrmeme-packs.git ~/emoji
-git clone https://github.com/gary675221-debug/purrmeme.git ~/purrmeme
+git clone https://github.com/slatewind/purrmeme-packs.git ~/emoji
+git clone https://github.com/slatewind/purrmeme.git ~/purrmeme
 
 # 2. Build the standalone bundle and install into Antigravity
 cd ~/purrmeme
@@ -54,8 +54,8 @@ node scripts/install.mjs --repo ~/emoji
 
 ```powershell
 # 1. Clone the companion sticker packs and plugin source
-git clone https://github.com/gary675221-debug/purrmeme-packs.git "$HOME\emoji"
-git clone https://github.com/gary675221-debug/purrmeme.git "$HOME\purrmeme"
+git clone https://github.com/slatewind/purrmeme-packs.git "$HOME\emoji"
+git clone https://github.com/slatewind/purrmeme.git "$HOME\purrmeme"
 
 # 2. Build the standalone bundle and install into Antigravity (omit any trailing backslash)
 cd "$HOME\purrmeme"
@@ -122,4 +122,4 @@ npm test
 
 ## License
 
-All plugin source code in this repository is licensed under the [MIT License](./LICENSE). See [purrmeme-packs](https://github.com/gary675221-debug/purrmeme-packs) for per-pack sticker licenses and attributions.
+All plugin source code in this repository is licensed under the [MIT License](./LICENSE). See [purrmeme-packs](https://github.com/slatewind/purrmeme-packs) for per-pack sticker licenses and attributions.

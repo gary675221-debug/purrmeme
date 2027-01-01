@@ -4,7 +4,7 @@
 
 面向 **Antigravity 桌面端**的跨平台本地多套系表情包与双向斗图插件（支持 **Windows / macOS / Linux**）。
 
-> **🎨 配套官方图库**：本插件仓库为纯代码（MIT 协议），不包含表情包图片资产，支持挂载任意本地图片目录。推荐直接搭配官方轻量化图库 👉 **[purrmeme-packs](https://github.com/gary675221-debug/purrmeme-packs)**（6 套系 145 张 320–400px WebP，开箱即用）。
+> **🎨 配套官方图库**：本插件仓库为纯代码（MIT 协议），不包含表情包图片资产，支持挂载任意本地图片目录。推荐直接搭配官方轻量化图库 👉 **[purrmeme-packs](https://github.com/slatewind/purrmeme-packs)**（6 套系 145 张 320–400px WebP，开箱即用）。
 
 ---
 
@@ -26,10 +26,10 @@
 
 ### 方式一：下载预构建 Release 包（免 `npm install`，最快）
 
-1. 下载并解压 [Releases](https://github.com/gary675221-debug/purrmeme/releases) 中最新版本的 `purrmeme-v*.zip`。
+1. 下载并解压 [Releases](https://github.com/slatewind/purrmeme/releases) 中最新版本的 `purrmeme-v*.zip`。
 2. 克隆官方图库（或准备任意本地图片文件夹）：
-   - **macOS / Linux**：`git clone https://github.com/gary675221-debug/purrmeme-packs.git ~/emoji`
-   - **Windows PowerShell**：`git clone https://github.com/gary675221-debug/purrmeme-packs.git "$HOME\emoji"`
+   - **macOS / Linux**：`git clone https://github.com/slatewind/purrmeme-packs.git ~/emoji`
+   - **Windows PowerShell**：`git clone https://github.com/slatewind/purrmeme-packs.git "$HOME\emoji"`
 3. 进入解压后的目录执行一键安装：
    - **macOS / Linux**：`node scripts/install.mjs --repo ~/emoji`
    - **Windows PowerShell**：`node scripts/install.mjs --repo "$HOME\emoji"`
@@ -40,8 +40,8 @@
 
 ```bash
 # 1. 下载配套图库与插件源码
-git clone https://github.com/gary675221-debug/purrmeme-packs.git ~/emoji
-git clone https://github.com/gary675221-debug/purrmeme.git ~/purrmeme
+git clone https://github.com/slatewind/purrmeme-packs.git ~/emoji
+git clone https://github.com/slatewind/purrmeme.git ~/purrmeme
 
 # 2. 构建单文件产物并安装到 Antigravity 插件目录
 cd ~/purrmeme
@@ -54,8 +54,8 @@ node scripts/install.mjs --repo ~/emoji
 
 ```powershell
 # 1. 下载配套图库与插件源码
-git clone https://github.com/gary675221-debug/purrmeme-packs.git "$HOME\emoji"
-git clone https://github.com/gary675221-debug/purrmeme.git "$HOME\purrmeme"
+git clone https://github.com/slatewind/purrmeme-packs.git "$HOME\emoji"
+git clone https://github.com/slatewind/purrmeme.git "$HOME\purrmeme"
 
 # 2. 构建单文件产物并安装到 Antigravity 插件目录（注意路径不要带末尾反斜杠）
 cd "$HOME\purrmeme"
@@ -122,4 +122,4 @@ npm test
 
 ## 开源协议
 
-本插件仓库全部代码基于 [MIT License](./LICENSE) 开源。配套图库各套系的图片版权与署名详见 [purrmeme-packs](https://github.com/gary675221-debug/purrmeme-packs)。
+本插件仓库全部代码基于 [MIT License](./LICENSE) 开源。配套图库各套系的图片版权与署名详见 [purrmeme-packs](https://github.com/slatewind/purrmeme-packs)。
