@@ -10,6 +10,7 @@ import {
   atomicWriteFile,
   expandUserPath,
   invalidateRepoCache,
+  isUncOrDevicePath,
   loadRepo,
   stripPublic,
   validateRepoDir,
@@ -28,6 +29,8 @@ const DATA_URI_RE = /^data:([^;,]+);base64,([\s\S]*)$/i;
 const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
+const UNIFORM_SOURCE_READ_ERROR =
+  "无法读取指定的本地图片文件（文件不存在、无权限或非有效图片）。";
 const PILLOW_PROBE_SCRIPT =
   "import sys; from PIL import features; sys.exit(0 if features.check('webp') else 1)";
 
@@ -38,6 +41,8 @@ const PILLOW_CONVERT_SCRIPT = [
   "src, dst, max_side, quality = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])",
   "resample = getattr(Image, 'Resampling', Image).LANCZOS",
   "with Image.open(src) as im:",
+  "    if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:",
+  "        sys.exit(2)",
   "    im = ImageOps.exif_transpose(im)",
   "    has_alpha = im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)",
   "    im = im.convert('RGBA' if has_alpha else 'RGB')",
@@ -107,13 +112,83 @@ export function detectImageFormat(buffer) {
   return null;
 }
 
+export function isAnimatedImageBuffer(buffer) {
+  if (!buffer || !(buffer instanceof Uint8Array)) return false;
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (buf.length < 6) return false;
+
+  // GIF: GIF87a / GIF89a
+  const gifHeader = buf.subarray(0, 6).toString("ascii");
+  if (gifHeader === "GIF87a" || gifHeader === "GIF89a") {
+    return true;
+  }
+
+  // Animated WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    let offset = 12;
+    while (offset + 8 <= buf.length) {
+      const fourcc = buf.subarray(offset, offset + 4).toString("ascii");
+      const len = buf.readUInt32LE(offset + 4);
+      if (fourcc === "ANIM" || fourcc === "ANMF") return true;
+      if (fourcc === "VP8X" && len >= 1 && offset + 9 <= buf.length && (buf[offset + 8] & 0x02) !== 0) {
+        return true;
+      }
+      const nextOffset = offset + 8 + len + (len & 1);
+      if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > buf.length) {
+        break;
+      }
+      offset = nextOffset;
+    }
+    return false;
+  }
+
+  // APNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    let offset = 8;
+    while (offset + 8 <= buf.length) {
+      const len = buf.readUInt32BE(offset);
+      const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+      if (type === "acTL") return true;
+      if (type === "IDAT" || type === "IEND") return false;
+      const nextOffset = offset + 12 + len;
+      if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > buf.length) {
+        break;
+      }
+      offset = nextOffset;
+    }
+    return false;
+  }
+
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 路径、命名与数据校验工具
 // ---------------------------------------------------------------------------
 
 function isInsideRoot(realRoot, targetPath) {
   const rel = path.relative(realRoot, targetPath);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith("../") &&
+    !path.isAbsolute(rel)
+  );
 }
 
 function formatKiB(bytes) {
@@ -212,13 +287,16 @@ function decodeImageBase64(dataBase64) {
   return { buffer, mimeHint };
 }
 
-async function readSourceImage(sourcePath) {
+async function readSourceImage(sourcePath, { hideFsDetails = false } = {}) {
   if (typeof sourcePath !== "string") {
     throw new Error("图片源路径必须是字符串。");
   }
   const expanded = expandUserPath(sourcePath);
   if (!expanded) {
     throw new Error("图片源路径不能为空。");
+  }
+  if (isUncOrDevicePath(expanded)) {
+    throw new Error("拒绝从网络共享（UNC）或设备路径导入图片。");
   }
   if (!path.isAbsolute(expanded)) {
     throw new Error(`图片源路径必须是绝对路径：${expanded}`);
@@ -228,19 +306,29 @@ async function readSourceImage(sourcePath) {
   try {
     stat = await fs.stat(resolved);
   } catch {
-    throw new Error(`图片源文件不存在或无法访问：${resolved}`);
+    throw new Error(hideFsDetails ? UNIFORM_SOURCE_READ_ERROR : `图片源文件不存在或无法访问：${resolved}`);
   }
   if (!stat.isFile()) {
-    throw new Error(`图片源路径不是普通文件：${resolved}`);
+    throw new Error(hideFsDetails ? UNIFORM_SOURCE_READ_ERROR : `图片源路径不是普通文件：${resolved}`);
+  }
+  if (stat.size === 0) {
+    throw new Error(hideFsDetails ? UNIFORM_SOURCE_READ_ERROR : `图片源文件为空：${resolved}`);
   }
   if (stat.size > MAX_SOURCE_FILE_BYTES) {
     throw new Error(
-      `源文件体积过大（${(stat.size / (1024 * 1024)).toFixed(1)} MiB），超过 20 MiB 导入上限，请先压缩后再导入。`
+      hideFsDetails
+        ? UNIFORM_SOURCE_READ_ERROR
+        : `源文件体积过大（${(stat.size / (1024 * 1024)).toFixed(1)} MiB），超过 20 MiB 导入上限，请先压缩后再导入。`
     );
   }
-  const buffer = await fs.readFile(resolved);
+  let buffer;
+  try {
+    buffer = await fs.readFile(resolved);
+  } catch {
+    throw new Error(hideFsDetails ? UNIFORM_SOURCE_READ_ERROR : `图片源文件不存在或无法访问：${resolved}`);
+  }
   if (buffer.length === 0) {
-    throw new Error(`图片源文件为空：${resolved}`);
+    throw new Error(hideFsDetails ? UNIFORM_SOURCE_READ_ERROR : `图片源文件为空：${resolved}`);
   }
   return { buffer, fileName: path.basename(resolved) };
 }
@@ -307,7 +395,11 @@ async function readManifestStrict(manifestPath) {
 // 可选 WebP 自动压缩转换（Python Pillow / ffmpeg）
 // ---------------------------------------------------------------------------
 
-async function probeWebpEncoder() {
+export function resetEncoderCacheForTest() {
+  cachedWebpEncoder = undefined;
+}
+
+export async function probeWebpEncoder() {
   if (cachedWebpEncoder) return cachedWebpEncoder;
 
   const pythonCandidates =
@@ -448,6 +540,7 @@ export async function importEmojiImage({
   tags,
   convertToWebp = true,
   allowDuplicate = false,
+  hideFsDetails = false,
 } = {}) {
   const hasBase64 = dataBase64 !== undefined && dataBase64 !== null && String(dataBase64).trim() !== "";
   const hasSourcePath = sourcePath !== undefined && sourcePath !== null && String(sourcePath).trim() !== "";
@@ -468,21 +561,31 @@ export async function importEmojiImage({
       if (hintExt) resolvedFileName = `emoji${hintExt}`;
     }
   } else {
-    const loaded = await readSourceImage(sourcePath);
+    const loaded = await readSourceImage(sourcePath, { hideFsDetails });
     buffer = loaded.buffer;
     if (!resolvedFileName) resolvedFileName = loaded.fileName;
   }
 
   let detected = detectImageFormat(buffer);
   if (!detected) {
-    throw new Error("不支持或已损坏的图片格式：Magic Bytes 校验失败（仅支持 PNG、JPEG、GIF、WebP）。");
+    throw new Error(
+      fromSourcePath && hideFsDetails
+        ? UNIFORM_SOURCE_READ_ERROR
+        : "不支持或已损坏的图片格式：Magic Bytes 校验失败（仅支持 PNG、JPEG、GIF、WebP）。"
+    );
+  }
+
+  const isAnimated = isAnimatedImageBuffer(buffer);
+  if (isAnimated && buffer.length > MAX_IMAGE_BYTES) {
+    throw new Error(
+      `动图（GIF/APNG/动态WebP）体积过大（${formatKiB(buffer.length)} KiB），超过 ${formatKiB(MAX_IMAGE_BYTES)} KiB 上限，请压缩后再导入。`
+    );
   }
 
   let convertedFrom = null;
   if (
-    fromSourcePath &&
     convertToWebp !== false &&
-    detected.ext !== ".gif" &&
+    !isAnimated &&
     (detected.ext !== ".webp" || buffer.length > MAX_IMAGE_BYTES)
   ) {
     const conv = await tryConvertToWebp(buffer, detected);
@@ -569,7 +672,7 @@ export async function importEmojiImage({
     }
     let idSuffix = 2;
     while (usedIds.has(candidateId.toLowerCase())) {
-      candidateId = `${safeStem}-${idSuffix++}`;
+      candidateId = `${packId}-${safeStem}-${idSuffix++}`;
     }
     finalId = candidateId;
 

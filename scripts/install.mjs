@@ -123,7 +123,9 @@ function normalizeForCompare(targetPath) {
   if (resolved !== parsed.root) {
     resolved = resolved.replace(/[\\/]+$/, '');
   }
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved;
 }
 
 /**
@@ -144,7 +146,7 @@ function stripOuterQuotes(value) {
   ) {
     raw = raw.slice(1, -1).trim();
   }
-  return raw.replace(/^["']+|["']+$/g, '').trim();
+  return raw;
 }
 
 export function expandTilde(inputPath, homeDir = os.homedir()) {
@@ -538,6 +540,16 @@ function readManifest(manifestPath) {
   }
 }
 
+export function isRelativeInside(rel) {
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith('../') &&
+    !path.isAbsolute(rel)
+  );
+}
+
 /**
  * 将相对 POSIX 路径安全解析到根目录下，防止路径穿越。
  * @param {string} rootDir
@@ -548,7 +560,7 @@ function resolveUnderRoot(rootDir, relPosix) {
   const resolvedRoot = path.resolve(rootDir);
   const fullPath = path.resolve(resolvedRoot, ...relPosix.split('/'));
   const rel = path.relative(resolvedRoot, fullPath);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!isRelativeInside(rel)) {
     throw new Error(`检测到非法相对路径：${relPosix}`);
   }
   return fullPath;
@@ -556,12 +568,13 @@ function resolveUnderRoot(rootDir, relPosix) {
 
 /**
  * 递归清理空目录（严格限制在 rootDir 及其子目录内）。
- * @param {string} startDirs
+ * @param {Iterable<string>} startDirs
  * @param {string} rootDir
  * @param {boolean} dryRun
+ * @param {{ includeRoot?: boolean }} [options]
  * @returns {string[]}
  */
-function cleanupEmptyDirs(startDirs, rootDir, dryRun) {
+function cleanupEmptyDirs(startDirs, rootDir, dryRun, { includeRoot = true } = {}) {
   const rootNorm = normalizeForCompare(rootDir);
   const removedDirs = [];
   const removedSet = new Set();
@@ -573,10 +586,9 @@ function cleanupEmptyDirs(startDirs, rootDir, dryRun) {
     while (true) {
       const currentNorm = normalizeForCompare(current);
       const rel = path.relative(rootDir, current);
-      const isInsideOrRoot =
-        currentNorm === rootNorm || (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel));
+      const isInsideOrRoot = currentNorm === rootNorm || isRelativeInside(rel);
       if (!isInsideOrRoot) break;
-      if (!candidateMap.has(currentNorm)) {
+      if ((includeRoot || currentNorm !== rootNorm) && !candidateMap.has(currentNorm)) {
         candidateMap.set(currentNorm, current);
       }
       if (currentNorm === rootNorm) break;
@@ -587,7 +599,9 @@ function cleanupEmptyDirs(startDirs, rootDir, dryRun) {
   for (const dir of startDirs) {
     addAncestors(dir);
   }
-  addAncestors(rootDir);
+  if (includeRoot) {
+    addAncestors(rootDir);
+  }
 
   // 严格自底向上（按规范化路径长度降序，子目录一定排在父目录之前）
   const ordered = Array.from(candidateMap.entries()).sort((a, b) => b[1].length - a[1].length);
@@ -620,8 +634,17 @@ function createBackupIfExists(filePath, dryRun) {
   return backupPath;
 }
 
+export function getPluginBackupDir(destDir) {
+  const parentDir = path.dirname(path.resolve(destDir));
+  const baseRoot =
+    path.basename(parentDir).toLowerCase() === 'plugins'
+      ? path.dirname(parentDir)
+      : parentDir;
+  return path.join(baseRoot, '.cat-emoji-backups');
+}
+
 function getPluginBackupPath(destDir, rel, now = new Date()) {
-  const backupDir = path.join(path.dirname(destDir), '.cat-emoji-backups');
+  const backupDir = getPluginBackupDir(destDir);
   const flatName = rel.replace(/[\\/]+/g, '__');
   const base = path.join(backupDir, `${flatName}.bak.${formatTimestamp(now)}`);
   if (!fs.existsSync(base)) return base;
@@ -700,12 +723,60 @@ function installPlugin(opts, logger) {
   }
 
   const manifestPath = path.join(opts.dest, MANIFEST_FILENAME);
+  const prevManifestRes = readManifest(manifestPath);
+  const newFileSet = new Set(fileEntries.map((f) => f.rel));
+  const removedObsolete = [];
+  const keptObsolete = [];
+  const obsoleteToUnlink = [];
+  const touchedObsoleteDirs = new Set();
+
+  if (prevManifestRes.manifest) {
+    for (const [oldRel, expectedSha] of Object.entries(prevManifestRes.manifest.files)) {
+      if (newFileSet.has(oldRel)) continue;
+      let oldPath;
+      try {
+        oldPath = resolveUnderRoot(opts.dest, oldRel);
+      } catch {
+        keptObsolete.push({ rel: oldRel, reason: '旧清单路径非法，已跳过' });
+        continue;
+      }
+      let st;
+      try {
+        st = fs.lstatSync(oldPath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const oldBuf = fs.readFileSync(oldPath);
+      const actualSha = hashInstalledFile(oldRel, oldBuf);
+      const rawSha = sha256Buffer(oldBuf);
+      if (actualSha === expectedSha || rawSha === expectedSha) {
+        removedObsolete.push(oldRel);
+        obsoleteToUnlink.push(oldPath);
+        touchedObsoleteDirs.add(path.dirname(oldPath));
+      } else {
+        keptObsolete.push({ rel: oldRel, reason: '文件已被用户修改，已保留' });
+      }
+    }
+  }
 
   if (opts.dryRun) {
     logger.log(`[dry-run] 预览安装 plugin：${opts.source} -> ${opts.dest}`);
     logger.log(`[dry-run] 将要安装 ${fileEntries.length} 个运行时文件：`);
     for (const item of fileEntries) {
       logger.log(`  + ${item.rel}`);
+    }
+    if (removedObsolete.length > 0) {
+      logger.log(`[dry-run] 将清理 ${removedObsolete.length} 个旧版残留文件：`);
+      for (const rel of removedObsolete) {
+        logger.log(`  - ${rel}`);
+      }
+    }
+    if (keptObsolete.length > 0) {
+      logger.log(`[dry-run] 将保留 ${keptObsolete.length} 个已修改的旧版文件：`);
+      for (const item of keptObsolete) {
+        logger.log(`  [保留] ${item.rel}（${item.reason}）`);
+      }
     }
     if (repoOverride) {
       logger.log(
@@ -728,6 +799,8 @@ function installPlugin(opts, logger) {
       manifestPath,
       files: fileEntries.map((f) => f.rel),
       backups: plannedBackups.map((b) => b.backupPath),
+      removedObsolete,
+      keptObsolete,
       repoOverride,
     };
   }
@@ -745,6 +818,15 @@ function installPlugin(opts, logger) {
     manifestFiles[item.rel] = item.sha256;
   }
 
+  for (const oldPath of obsoleteToUnlink) {
+    if (fs.existsSync(oldPath)) {
+      fs.unlinkSync(oldPath);
+    }
+  }
+  if (touchedObsoleteDirs.size > 0) {
+    cleanupEmptyDirs(touchedObsoleteDirs, opts.dest, false, { includeRoot: false });
+  }
+
   const manifest = {
     schemaVersion: 2,
     installedAt: new Date().toISOString(),
@@ -753,6 +835,12 @@ function installPlugin(opts, logger) {
   writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   logger.log(`已完成 plugin 安装：${opts.dest}（共 ${fileEntries.length} 个运行时文件）`);
+  if (removedObsolete.length > 0) {
+    logger.log(`已清理 ${removedObsolete.length} 个旧版残留文件`);
+  }
+  for (const item of keptObsolete) {
+    logger.log(`  [保留] ${item.rel}（${item.reason}）`);
+  }
   if (repoOverride) {
     logger.log(`已覆写 mcp_config.json 中的 --default-repo=${repoOverride.newRepo}`);
   }
@@ -769,6 +857,8 @@ function installPlugin(opts, logger) {
     manifestPath,
     files: fileEntries.map((f) => f.rel),
     backups,
+    removedObsolete,
+    keptObsolete,
     repoOverride,
   };
 }
@@ -914,6 +1004,7 @@ function uninstallPlugin(opts, logger) {
       kept: [],
       missing: [],
       manifestRemoved: false,
+      removedBackupDir: null,
       removedDirs: [],
       errors: [error],
     };
@@ -946,10 +1037,18 @@ function uninstallPlugin(opts, logger) {
   }
 
   let manifestRemoved = false;
+  let removedBackupDir = null;
   if (kept.length === 0) {
     manifestRemoved = true;
     if (!opts.dryRun && fs.existsSync(manifestPath)) {
       fs.unlinkSync(manifestPath);
+    }
+    const backupDir = getPluginBackupDir(opts.dest);
+    if (fs.existsSync(backupDir)) {
+      removedBackupDir = backupDir;
+      if (!opts.dryRun) {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -967,6 +1066,9 @@ function uninstallPlugin(opts, logger) {
   } else if (manifestRemoved) {
     logger.log(`  ${prefix}已移除安装清单：${manifestPath}`);
   }
+  if (removedBackupDir) {
+    logger.log(`  ${prefix}${opts.dryRun ? '将移除' : '已移除'}备份目录：${removedBackupDir}`);
+  }
 
   return {
     ok: true,
@@ -977,6 +1079,7 @@ function uninstallPlugin(opts, logger) {
     kept,
     missing,
     manifestRemoved,
+    removedBackupDir,
     removedDirs,
     errors: [],
   };

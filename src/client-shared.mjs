@@ -6,6 +6,59 @@ export function isSafeImageDataUri(uri) {
   return typeof uri === "string" && SAFE_IMAGE_URI_RE.test(uri);
 }
 
+export function isAnimatedImageBytes(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 6) return false;
+  const readAscii = (start, len) => {
+    if (start < 0 || len < 0 || start + len > bytes.length) return "";
+    let out = "";
+    for (let i = 0; i < len; i += 1) out += String.fromCharCode(bytes[start + i]);
+    return out;
+  };
+  const readU32LE = (off) =>
+    (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+  const readU32BE = (off) =>
+    ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
+
+  const gifSig = readAscii(0, 6);
+  if (gifSig === "GIF87a" || gifSig === "GIF89a") return true;
+
+  if (bytes.length >= 12 && readAscii(0, 4) === "RIFF" && readAscii(8, 4) === "WEBP") {
+    let offset = 12;
+    while (offset + 8 <= bytes.length) {
+      const fourcc = readAscii(offset, 4);
+      const len = readU32LE(offset + 4);
+      if (fourcc === "ANIM" || fourcc === "ANMF") return true;
+      if (fourcc === "VP8X" && len >= 1 && offset + 9 <= bytes.length && (bytes[offset + 8] & 0x02) !== 0) {
+        return true;
+      }
+      const step = 8 + len + (len & 1);
+      if (len > bytes.length || step <= 0 || offset + step > bytes.length) break;
+      offset += step;
+    }
+    return false;
+  }
+
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    let offset = 8;
+    while (offset + 8 <= bytes.length) {
+      const len = readU32BE(offset);
+      const type = readAscii(offset + 4, 4);
+      if (type === "acTL") return true;
+      if (type === "IDAT" || type === "IEND") return false;
+      const step = 12 + len;
+      if (len > bytes.length || step <= 0 || offset + step > bytes.length) break;
+      offset += step;
+    }
+    return false;
+  }
+
+  return false;
+}
+
 export function escapeHtml(str) {
   return String(str ?? "")
     .replaceAll("&", "&amp;")
@@ -135,7 +188,7 @@ export function renderMediaHtml(item, { src, failed, sending, titleText, oversiz
   if (src) {
     const dis = sending ? " disabled" : "";
     const ttl = escapeHtml(titleText || `点击发送：${item.caption || item.id}`);
-    return `<button type="button" class="ce-thumb-btn" data-send-id="${safeId}" title="${ttl}"${dis}><img class="ce-thumb" src="${src}" alt="${safeCap}" decoding="async" /></button>`;
+    return `<button type="button" class="ce-thumb-btn" data-send-id="${safeId}" title="${ttl}"${dis}><img class="ce-thumb" data-img-id="${safeId}" src="${src}" alt="${safeCap}" decoding="async" /></button>`;
   }
   if (failed) {
     return `<button type="button" class="ce-retry-btn" data-retry-id="${safeId}">加载失败，点此重试</button>`;
@@ -161,6 +214,7 @@ export function createImageLoader(app, opts) {
   const queued = new Set();
   let generation = 0;
   let activePumps = 0;
+  let effectiveBatchSize = batchSize;
   let batchToolSupported = true;
   let observer = null;
 
@@ -200,6 +254,7 @@ export function createImageLoader(app, opts) {
 
   function reset({ clearImages = false } = {}) {
     generation += 1;
+    effectiveBatchSize = batchSize;
     queued.clear();
     inFlight.clear();
     failed.clear();
@@ -303,7 +358,7 @@ export function createImageLoader(app, opts) {
           const item = getItem(id);
           if (!item || item.oversized || images.has(id) || failed.has(id) || inFlight.has(id)) continue;
           batch.push(id);
-          if (batch.length >= batchSize) break;
+          if (batch.length >= effectiveBatchSize) break;
         }
         if (batch.length === 0) break;
 
@@ -321,8 +376,10 @@ export function createImageLoader(app, opts) {
             const deferredList = Array.isArray(sc?.deferred) ? sc.deferred : [];
             const deferredSet = new Set(deferredList);
 
+            let loadedCount = 0;
             for (const [imgId, uri] of Object.entries(imgs)) {
-              if (!setImage(imgId, uri)) failed.add(imgId);
+              if (setImage(imgId, uri)) loadedCount += 1;
+              else failed.add(imgId);
               inFlight.delete(imgId);
               onMediaUpdated(imgId);
             }
@@ -343,6 +400,11 @@ export function createImageLoader(app, opts) {
                   onMediaUpdated(id);
                 }
               }
+            }
+            if (deferredList.length > 0 && loadedCount > 0) {
+              effectiveBatchSize = Math.max(1, Math.min(effectiveBatchSize, loadedCount));
+            } else if (deferredList.length === 0 && batch.length === effectiveBatchSize) {
+              effectiveBatchSize = Math.min(batchSize, effectiveBatchSize * 2);
             }
             if (deferredList.length > 0 && deferredList.length === batch.length) {
               haltedOnFullDefer = true;
@@ -371,6 +433,14 @@ export function createImageLoader(app, opts) {
     }
   }
 
+  function markFailed(id) {
+    if (!id) return;
+    images.delete(id);
+    inFlight.delete(id);
+    failed.add(id);
+    onMediaUpdated(id);
+  }
+
   async function retry(id) {
     if (!getCaps().serverTools) return false;
     failed.delete(id);
@@ -389,6 +459,7 @@ export function createImageLoader(app, opts) {
     initObserver,
     observeCards,
     unobserve,
+    markFailed,
     retry,
     kick: () => void pump(),
   };

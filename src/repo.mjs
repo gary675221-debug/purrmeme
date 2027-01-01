@@ -47,7 +47,8 @@ const CACHE_FRESH_TTL_MS = 30_000;
 const RECENT_FLUSH_DEBOUNCE_MS = 400;
 const STAT_CONCURRENCY = 16;
 const HASH_CONCURRENCY = 8;
-const SKIP_DIRS = new Set([".git", "node_modules"]);
+const SKIP_DIRS = new Set([".git", "node_modules", "scripts", "docs", "test", ".originals-backup"]);
+const TEMP_FILE_RE = /\.tmp(\.|$)/i;
 const RULES_START_MARKER = "<!-- CAT_EMOJI_DYNAMIC_START -->";
 const RULES_END_MARKER = "<!-- CAT_EMOJI_DYNAMIC_END -->";
 
@@ -103,7 +104,7 @@ const writeQueues = new Map();
 
 function normalizeKey(p) {
   const resolved = path.resolve(String(p));
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
 }
 
 export async function withWriteQueue(key, fn) {
@@ -225,10 +226,15 @@ export function expandUserPath(dirPath, homeDir = os.homedir()) {
   return raw;
 }
 
+export function isUncOrDevicePath(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  return trimmed.startsWith("\\\\") || trimmed.startsWith("//");
+}
+
 function isForeignPlatformPath(rawPath, platform = process.platform) {
   if (!rawPath) return false;
   if (platform !== "win32" && WINDOWS_DRIVE_RE.test(rawPath)) return true;
-  if (platform === "win32" && POSIX_ROOT_RE.test(rawPath) && !rawPath.startsWith("//")) return true;
+  if (platform === "win32" && POSIX_ROOT_RE.test(rawPath)) return true;
   return false;
 }
 
@@ -306,6 +312,7 @@ export function resolveEffectiveRepoDir(settings, defaultRepo, dataDir, opts = {
 export async function validateRepoDir(dirPath) {
   const raw = expandUserPath(dirPath);
   if (!raw) throw new Error("仓库路径不能为空。");
+  if (isUncOrDevicePath(raw)) throw new Error(`拒绝访问网络共享（UNC）或设备路径：${raw}`);
   if (!path.isAbsolute(raw)) throw new Error(`仓库路径必须是绝对路径：${raw}`);
   const resolved = path.resolve(raw);
   let stat;
@@ -325,7 +332,13 @@ export async function validateRepoDir(dirPath) {
 
 function isInsideRoot(realRoot, targetPath) {
   const rel = path.relative(realRoot, targetPath);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith("../") &&
+    !path.isAbsolute(rel)
+  );
 }
 
 function blockPath(msg, detail) {
@@ -335,9 +348,10 @@ function blockPath(msg, detail) {
 
 export async function resolveSafeImagePath(repoRoot, relativeOrFullPath, cachedRealRoot = null) {
   if (!repoRoot || !relativeOrFullPath) blockPath("图片路径参数为空。", `${relativeOrFullPath}`);
-  const realRoot = cachedRealRoot || (await fs.realpath(path.resolve(repoRoot)));
   const raw = String(relativeOrFullPath).trim();
   if (!raw || raw.includes("\0")) blockPath("非法图片路径。", raw);
+  if (isUncOrDevicePath(raw)) blockPath(`拒绝访问网络共享（UNC）或设备路径：${raw}`, raw);
+  const realRoot = cachedRealRoot || (await fs.realpath(path.resolve(repoRoot)));
   const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(realRoot, raw);
   if (!isInsideRoot(realRoot, candidate)) blockPath("拒绝访问仓库目录之外的文件。", raw);
   let realFile;
@@ -445,11 +459,11 @@ export async function updateSettings(dataDir, patch = {}) {
       next.frequency = patch.frequency;
     }
 
-    // 先应用显式 patch.markUsedIds，再叠加较新的 pendingBefore，保证最新发图排在最前
+    // flushOnePending 传 markUsedIds 时，pendingBefore 较新；显式传 markUsedId 时，当前调用最新
     const orderedIds = [];
     if (Array.isArray(patch.markUsedIds)) orderedIds.push(...patch.markUsedIds);
-    if (patch.markUsedId) orderedIds.push(patch.markUsedId);
     if (pendingBefore.length > 0) orderedIds.push(...pendingBefore);
+    if (patch.markUsedId) orderedIds.push(patch.markUsedId);
     if (orderedIds.length > 0) next.recent = mergeRecentIds(next.recent, orderedIds);
 
     if (patch.toggleFavoriteId) {
@@ -572,7 +586,7 @@ function closeRepoWatchers(repoKey) {
 function attachRepoWatchers(repoKey, dirs) {
   closeRepoWatchers(repoKey);
   const watchers = [];
-  for (const dir of dirs.slice(0, 12)) {
+  for (const dir of dirs.slice(0, 64)) {
     try {
       const w = fsWatch(dir, { persistent: false }, () => {
         const c = catalogCache.get(repoKey);
@@ -621,30 +635,14 @@ export function invalidateRepoCache(repoDir = null, { keepImageCache = false } =
 
 export async function readImageDataUri(entry, { trusted = false } = {}) {
   if (!entry?.fullPath || !entry?.repoRoot) throw new Error("表情包条目缺少文件路径信息。");
-  const cacheKey = normalizeKey(entry.fullPath);
-  const repoKey = normalizeKey(entry.repoRoot);
-  const repoCached = catalogCache.get(repoKey);
-  const isFreshTrusted =
-    trusted &&
-    repoCached &&
-    !repoCached.dirty &&
-    Date.now() - repoCached.checkedAt < CACHE_FRESH_TTL_MS;
-
-  // 热路径 0 syscall 命中：条目已通过 loadRepo 校验且仓库处于新鲜期
-  if (isFreshTrusted) {
-    const hit = imageCache.get(cacheKey);
-    if (hit) {
-      imageCache.delete(cacheKey);
-      imageCache.set(cacheKey, hit);
-      return hit.dataUri;
-    }
-  }
-
   const safePath = trusted ? entry.fullPath : await resolveSafeImagePath(entry.repoRoot, entry.fullPath);
   const safeKey = normalizeKey(safePath);
   const stat = await fs.stat(safePath);
   entry.sizeBytes = stat.size;
   entry.oversized = stat.size > MAX_IMAGE_BYTES;
+  if (stat.size === 0) {
+    throw new Error(`图片「${entry.caption || entry.id}」为空文件（0 字节），无法读取。`);
+  }
   if (stat.size > MAX_IMAGE_BYTES) {
     throw new Error(`图片「${entry.caption || entry.id}」体积过大（${Math.round(stat.size / 1024)} KiB），超过 720 KiB 上限。`);
   }
@@ -770,13 +768,18 @@ async function scanImageFilesRecursive(realRoot) {
               watchedDirs.push(realTarget);
               await walk(realTarget, depth + 1);
             }
-          } else if (st.isFile() && IMAGE_MIME.has(path.extname(realTarget).toLowerCase())) {
+          } else if (
+            st.isFile() &&
+            !TEMP_FILE_RE.test(name) &&
+            !TEMP_FILE_RE.test(path.basename(realTarget)) &&
+            IMAGE_MIME.has(path.extname(realTarget).toLowerCase())
+          ) {
             pendingFiles.push({ safePath: realTarget, stat: st });
           }
         } catch {
           // ignore broken symlink
         }
-      } else if (d.isFile() && IMAGE_MIME.has(path.extname(name).toLowerCase())) {
+      } else if (d.isFile() && !TEMP_FILE_RE.test(name) && IMAGE_MIME.has(path.extname(name).toLowerCase())) {
         // 普通文件已在 realRoot 内且非符号链接，跳过昂贵的 NTFS fs.realpath！
         pendingFiles.push({ safePath: fullPath, stat: null });
       }
@@ -879,7 +882,7 @@ function parseManifest(raw, defaultPackId) {
       id: typeof item.id === "string" ? item.id.trim() : "",
       pack: packId,
       file: rel,
-      caption: typeof item.caption === "string" ? item.caption.trim() : typeof item.text === "string" ? item.text.trim() : "",
+      caption: typeof item.caption === "string" ? item.caption.trim() : typeof item.name === "string" ? item.name.trim() : typeof item.text === "string" ? item.text.trim() : "",
       mood: typeof item.mood === "string" ? item.mood.trim() : typeof item.emotion === "string" ? item.emotion.trim() : typeof item.description === "string" ? item.description.trim() : "",
       tags: normalizeTags(item.tags ?? item.keywords),
       sha256: typeof item.sha256 === "string" ? item.sha256.trim() : "",
@@ -893,13 +896,14 @@ function assignUniqueIds(entries) {
   const ordered = [...entries].sort((a, b) => Number(a.unindexed) - Number(b.unindexed));
   for (const entry of ordered) {
     const base = makeSafeId(entry.id || path.basename(entry.file, path.extname(entry.file)), "emoji");
+    const packSlug = makeSafeId(entry.pack, "pack");
     let candidate = base;
     if (used.has(candidate.toLowerCase())) {
-      candidate = `${makeSafeId(entry.pack, "pack")}-${base}`;
+      candidate = `${packSlug}-${base}`;
     }
     let suffix = 2;
     while (used.has(candidate.toLowerCase())) {
-      candidate = `${base}-${suffix++}`;
+      candidate = `${packSlug}-${base}-${suffix++}`;
     }
     used.add(candidate.toLowerCase());
     entry.id = candidate;
@@ -958,7 +962,7 @@ function buildSearchIndex(catalog, packs) {
     const e = catalog[i];
     byId.set(e.id, e);
     byIdLower.set(e.id.toLowerCase(), e);
-    if (!e.oversized) usableCatalog.push(e);
+    if (!e.oversized && e.sizeBytes > 0) usableCatalog.push(e);
     publicCatalog[i] = stripPublic(e);
 
     const idL = e.id.toLowerCase();
@@ -969,7 +973,7 @@ function buildSearchIndex(catalog, packs) {
     const tagsL = (e.tags || []).map((t) => String(t).toLowerCase());
     e._s = { idL, packL, packNameL, capL, moodL, tagsL, tagsSet: new Set(tagsL) };
 
-    if (!e.oversized) {
+    if (!e.oversized && e.sizeBytes > 0) {
       addTerm(idL, e);
       addTerm(packL, e);
       for (const t of tagsL) {
@@ -1235,7 +1239,7 @@ function ensureSearchFields(e) {
 
 export function searchEmojis(repoOrCatalog, { query = "", tag = "", pack = "", limit = 5, recent = [] } = {}) {
   const isRepo = repoOrCatalog && !Array.isArray(repoOrCatalog) && repoOrCatalog.index;
-  const catalog = isRepo ? repoOrCatalog.index.usableCatalog : (repoOrCatalog || []).filter((e) => !e.oversized && e.sizeBytes <= MAX_IMAGE_BYTES);
+  const catalog = isRepo ? repoOrCatalog.index.usableCatalog : (repoOrCatalog || []).filter((e) => !e.oversized && e.sizeBytes > 0 && e.sizeBytes <= MAX_IMAGE_BYTES);
   const packFilter = String(pack ?? "").trim().toLowerCase();
   const tagFilter = String(tag ?? "").trim().toLowerCase();
   const rawQuery = String(query ?? "").trim();
@@ -1370,19 +1374,30 @@ export function findEmojiForSend(repoOrCatalog, { id = "", query = "", pack = ""
     const exact = isRepo
       ? repoOrCatalog.index.byId.get(idClean) || repoOrCatalog.index.byIdLower.get(idClean.toLowerCase())
       : (repoOrCatalog || []).find((e) => e.id.toLowerCase() === idClean.toLowerCase());
-    if (exact) return { entry: exact, fallback: false };
-    // 若传了不存在的 id，顺带尝试把 id 当 query 搜索，避免二次往返
-    const byQuery = searchEmojis(repoOrCatalog, { query: idClean, pack, tag, limit: 1, recent });
-    if (byQuery[0]) return { entry: byQuery[0], fallback: false };
+    if (exact && !exact.oversized && exact.sizeBytes > 0 && exact.sizeBytes <= MAX_IMAGE_BYTES) {
+      return { entry: exact, fallback: false };
+    }
+    // 若传了不存在或不可用（超限/空文件）的 id，尝试搜索替代，避免二次往返
+    const byQuery = searchEmojis(repoOrCatalog, {
+      query: query || exact?.caption || idClean,
+      pack,
+      tag,
+      limit: 1,
+      recent,
+    });
+    if (byQuery[0]) return { entry: byQuery[0], fallback: Boolean(exact) };
   }
 
-  const hits = searchEmojis(repoOrCatalog, { query, pack, tag, limit: 1, recent });
-  if (hits[0]) return { entry: hits[0], fallback: false };
+  const qClean = String(query ?? "").trim();
+  if (qClean || !idClean) {
+    const hits = searchEmojis(repoOrCatalog, { query: qClean, pack, tag, limit: 1, recent });
+    if (hits[0]) return { entry: hits[0], fallback: false };
+  }
 
   // 零未命中兜底：绝不返回 isError 触发模型第二次往返（立省 2.5–4.5s）
   const usable = isRepo
     ? repoOrCatalog.index.usableCatalog
-    : (repoOrCatalog || []).filter((e) => !e.oversized && e.sizeBytes <= MAX_IMAGE_BYTES);
+    : (repoOrCatalog || []).filter((e) => !e.oversized && e.sizeBytes > 0 && e.sizeBytes <= MAX_IMAGE_BYTES);
   if (usable.length === 0) return null;
 
   const recentSet = new Set(recent.slice(0, 6));
@@ -1395,7 +1410,7 @@ export function findEmojiForSend(repoOrCatalog, { id = "", query = "", pack = ""
 
   for (const prefId of FALLBACK_PREFERRED_IDS) {
     const cand = byId.get(prefId);
-    if (cand && !cand.oversized && !recentSet.has(cand.id) && (!packFilter || ensureSearchFields(cand).packL === packFilter)) {
+    if (cand && !cand.oversized && cand.sizeBytes > 0 && !recentSet.has(cand.id) && (!packFilter || ensureSearchFields(cand).packL === packFilter)) {
       return { entry: cand, fallback: true };
     }
   }

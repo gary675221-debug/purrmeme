@@ -53,7 +53,7 @@ if (!hostEnv.isDesktop) {
   const isolatedServer = new McpServer(
     {
       name: "cat-emoji",
-      version: "1.17.0",
+      version: "1.18.0",
     },
     { capabilities: { tools: {} } }
   );
@@ -149,7 +149,7 @@ function pickQuickReplies(repo, settings, excludeId, maxCount = 3) {
     if (picked.length >= maxCount || !id || seen.has(id)) return;
     if (id === excludeId && usable.length > maxCount) return;
     const item = byId.get(id);
-    if (!item || item.oversized) return;
+    if (!item || item.oversized || item.sizeBytes === 0) return;
     seen.add(id);
     picked.push({ id: item.id, caption: item.caption || item.id });
   };
@@ -168,7 +168,7 @@ function pickQuickReplies(repo, settings, excludeId, maxCount = 3) {
   }
   if (picked.length < maxCount && excludeId) {
     const item = byId.get(excludeId);
-    if (item && !item.oversized && !seen.has(excludeId)) {
+    if (item && !item.oversized && item.sizeBytes > 0 && !seen.has(excludeId)) {
       picked.push({ id: item.id, caption: item.caption || item.id });
     }
   }
@@ -213,7 +213,7 @@ function catalogPayload(settings, repo, initialImages) {
 
 const server = new McpServer({
   name: "cat-emoji",
-  version: "1.17.0",
+  version: "1.18.0",
 });
 
 function registerHtmlResource(name, uri, fileName, description, meta) {
@@ -356,7 +356,10 @@ server.registerTool(
     const startNo = slice.length === 0 ? 0 : pageOffset + 1;
     const endNo = slice.length === 0 ? 0 : pageOffset + slice.length;
     const packSummary = repo.packs.map((p) => `${p.id}(${p.name}: ${p.count})`).join("、") || "无";
-    const lines = slice.map((e) => `- ${e.id} [${e.pack}]: ${e.caption} | 情绪: ${e.mood || "待补标签"}`);
+    const lines = slice.map((e) => {
+      const sizeTag = e.oversized ? " [超限>720KiB]" : e.sizeBytes === 0 ? " [空文件]" : "";
+      return `- ${e.id} [${e.pack}]: ${e.caption}${sizeTag} | 情绪: ${e.mood || "待补标签"}`;
+    });
     const moreHint =
       endNo < filtered.length
         ? `\n（还有 ${filtered.length - endNo} 条，传 offset=${endNo} 继续查看）`
@@ -426,6 +429,7 @@ server.registerTool(
         mood,
         tags,
         convertToWebp: convertToWebp ?? true,
+        hideFsDetails: true,
       });
       await safeSyncRules();
       const { emoji, convertedFrom, repo } = result;
@@ -489,10 +493,28 @@ registerAppOnlyTool(
     const byId = repo.index.byId;
     const uniqueIds = [...new Set(ids)];
 
+    const failed = [];
+    const toRead = [];
+    const preDeferred = [];
+    let plannedBytes = 0;
+
+    for (const id of uniqueIds) {
+      const entry = byId.get(id);
+      if (!entry || entry.oversized || entry.sizeBytes === 0) {
+        failed.push(id);
+        continue;
+      }
+      const estBytes = Math.ceil(entry.sizeBytes / 3) * 4 + 32 + id.length + 12;
+      if (toRead.length === 0 || plannedBytes + estBytes <= MAX_BATCH_IMAGE_BYTES) {
+        toRead.push({ id, entry });
+        plannedBytes += estBytes;
+      } else {
+        preDeferred.push(id);
+      }
+    }
+
     const settled = await Promise.all(
-      uniqueIds.map(async (id) => {
-        const entry = byId.get(id);
-        if (!entry || entry.oversized) return { id, ok: false };
+      toRead.map(async ({ id, entry }) => {
         try {
           const dataUri = await readImageDataUri(entry, { trusted: true });
           return { id, ok: true, dataUri, bytes: dataUri.length + id.length + 12 };
@@ -503,8 +525,7 @@ registerAppOnlyTool(
     );
 
     const images = {};
-    const failed = [];
-    const deferred = [];
+    const overflowDeferred = [];
     let totalBytes = 0;
 
     for (const item of settled) {
@@ -512,14 +533,15 @@ registerAppOnlyTool(
         failed.push(item.id);
         continue;
       }
-      if (totalBytes > 0 && totalBytes + item.bytes > MAX_BATCH_IMAGE_BYTES) {
-        deferred.push(item.id);
+      if (Object.keys(images).length > 0 && totalBytes + item.bytes > MAX_BATCH_IMAGE_BYTES) {
+        overflowDeferred.push(item.id);
         continue;
       }
       images[item.id] = item.dataUri;
       totalBytes += item.bytes;
     }
 
+    const deferred = [...overflowDeferred, ...preDeferred];
     return ok(`images:${Object.keys(images).length}`, { images, failed, deferred });
   }
 );
@@ -703,7 +725,7 @@ async function startWarmup() {
     for (const id of hotIds) {
       if (seen.has(id) || hotEntries.length >= 24) continue;
       const entry = state.repo.index.byId.get(id);
-      if (entry && !entry.oversized) {
+      if (entry && !entry.oversized && entry.sizeBytes > 0) {
         seen.add(id);
         hotEntries.push(entry);
       }

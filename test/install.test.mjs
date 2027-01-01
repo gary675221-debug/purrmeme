@@ -11,10 +11,13 @@ import {
   RULES_END_MARKER,
   RULES_START_MARKER,
   collectSourceFiles,
+  getPluginBackupDir,
+  isRelativeInside,
   parseArgs,
   runCli,
   sha256Buffer,
 } from '../scripts/install.mjs';
+import { syncRulesFile } from '../src/repo.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INSTALL_SCRIPT = path.resolve(TEST_DIR, '..', 'scripts', 'install.mjs');
@@ -84,7 +87,7 @@ function createFakeSourceRepo(rootDir) {
   return srcDir;
 }
 
-test('parseArgs 正确解析参数默认值与边界错误', () => {
+test('parseArgs 正确解析参数默认值、未配对引号保留与边界错误', () => {
   const home = path.resolve(os.tmpdir(), 'fake-home');
   const parsed = parseArgs(['--home', home, '--repo', 'd:\\my\\repo\\']);
   assert.equal(parsed.target, 'plugin');
@@ -95,9 +98,36 @@ test('parseArgs 正确解析参数默认值与边界错误', () => {
   const parsedTilde = parseArgs(['--home', home, '--repo', '"~/emoji/"']);
   assert.equal(parsedTilde.repo, path.join(home, 'emoji').replace(/\\/g, '/'));
 
+  // M-09: 保留未配对的单引号
+  assert.equal(parseArgs(['--home', home, '--repo', "/tmp/gary's-emoji"]).repo, "/tmp/gary's-emoji");
+  assert.equal(parseArgs(['--home', home, '--repo', "/tmp/cat'"]).repo, "/tmp/cat'");
+
   assert.throws(() => parseArgs(['--target', 'invalid']), /无效的 --target/);
   assert.throws(() => parseArgs(['--check', '--uninstall']), /不能同时使用/);
   assert.throws(() => parseArgs(['--unknown-flag']), /未知参数/);
+});
+
+test('M-03 isRelativeInside 及含 .. 前缀文件名的安装/校验/卸载', () => {
+  assert.equal(isRelativeInside('..file.txt'), true);
+  assert.equal(isRelativeInside('..'), false);
+  assert.equal(isRelativeInside('../x'), false);
+
+  const tmp = makeTempWorkspace();
+  try {
+    const srcDir = createFakeSourceRepo(tmp);
+    writeText(path.join(srcDir, 'assets', '..cat.png'), 'dotdot-cat');
+    const destDir = path.join(tmp, 'installed-dotdot');
+    const { io } = makeSilentIo();
+
+    const installRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io);
+    assert.equal(installRes.ok, true);
+    assert.equal(fs.existsSync(path.join(destDir, 'assets', '..cat.png')), true);
+    assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--check'], io).ok, true);
+    assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--uninstall'], io).ok, true);
+    assert.equal(fs.existsSync(destDir), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('plugin --dry-run 零写入且不创建目标目录', () => {
@@ -143,7 +173,6 @@ test('plugin 安装、--repo 覆写 mcp_config.json 及 --check 校验通过', (
     );
     assert.equal(installRes.ok, true);
 
-    // 验证排除了开发文件与不应安装的文件，仅包含运行时文件
     assert.equal(fs.existsSync(path.join(destDir, '.git')), false);
     assert.equal(fs.existsSync(path.join(destDir, 'node_modules')), false);
     assert.equal(fs.existsSync(path.join(destDir, '.data')), false);
@@ -156,36 +185,30 @@ test('plugin 安装、--repo 覆写 mcp_config.json 及 --check 校验通过', (
     assert.equal(fs.existsSync(path.join(destDir, 'dist', 'panel.html')), true);
     assert.equal(fs.existsSync(path.join(destDir, 'plugin.json')), true);
 
-    // 验证 --default-repo= 已被覆写
     const destMcpPath = path.join(destDir, 'mcp_config.json');
     const destMcpRaw = fs.readFileSync(destMcpPath);
     const destMcp = JSON.parse(destMcpRaw.toString('utf8'));
     assert.ok(destMcp.mcpServers.emoji.args.includes(`--default-repo=${expectedRepoPosix}`));
 
-    // 验证清单记录的是覆写后的实际 SHA-256
     const manifest = JSON.parse(fs.readFileSync(path.join(destDir, MANIFEST_FILENAME), 'utf8'));
     assert.equal(manifest.schemaVersion, 2);
     assert.equal(manifest.files['mcp_config.json'], sha256Buffer(destMcpRaw));
 
-    // 模拟运行时动态更新 rules/AGENTS.md 的动态区，--check 仍应通过
     writeText(
       path.join(destDir, 'rules', 'AGENTS.md'),
       '# plugin rules\n<!-- CAT_EMOJI_DYNAMIC_START -->\n- 运行时自动刷新的 145 张表情包\n<!-- CAT_EMOJI_DYNAMIC_END -->\n'
     );
 
-    // 不带 --repo 执行 --check 也应兼容通过
     const checkRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--check'], io);
     assert.equal(checkRes.ok, true);
     assert.equal(checkRes.errors.length, 0);
 
-    // 带匹配 --repo 执行 --check 也通过
     const checkWithRepo = runCli(
       ['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--repo', customRepo, '--check'],
       io
     );
     assert.equal(checkWithRepo.ok, true);
 
-    // 带不匹配 --repo 执行 --check 应失败
     const checkWrongRepo = runCli(
       ['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--repo', path.join(tmp, 'wrong-repo'), '--check'],
       io
@@ -197,45 +220,143 @@ test('plugin 安装、--repo 覆写 mcp_config.json 及 --check 校验通过', (
   }
 });
 
-test('plugin 更新安装时为已存在的 mcp_config.json 和 rules/AGENTS.md 生成 .bak.* 备份', () => {
+test('M-09 备份目录置于 plugins/ 父级 .cat-emoji-backups，且干净卸载时一并清理', () => {
   const tmp = makeTempWorkspace();
   try {
     const srcDir = createFakeSourceRepo(tmp);
-    const destDir = path.join(tmp, 'installed-plugin');
+    const destDir = path.join(tmp, 'plugins', 'cat-emoji');
+    const expectedBackupDir = path.join(tmp, '.cat-emoji-backups');
     const { io } = makeSilentIo();
 
-    // 第一次安装
+    assert.equal(getPluginBackupDir(destDir), expectedBackupDir);
     assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io).ok, true);
 
-    // 修改目标配置与规则以便验证备份内容确为旧版
+    // 第一次更新生成备份
     writeText(path.join(destDir, 'mcp_config.json'), '{"old":true}\n');
     writeText(path.join(destDir, 'rules', 'AGENTS.md'), '# old user rules\n');
-
-    // 第二次更新安装（备份存放在同级 .cat-emoji-backups 目录，不污染插件目录）
     const updateRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io);
     assert.equal(updateRes.ok, true);
     assert.equal(updateRes.backups.length, 2);
+    assert.equal(fs.existsSync(expectedBackupDir), true);
+    assert.equal(fs.existsSync(path.join(tmp, 'plugins', '.cat-emoji-backups')), false);
 
-    const backupDir = path.join(path.dirname(destDir), '.cat-emoji-backups');
-    const mcpBaks = fs.readdirSync(backupDir).filter((f) => /^mcp_config\.json\.bak\.\d{8}-\d{6}/.test(f));
-    const rulesBaks = fs.readdirSync(backupDir).filter((f) => /^rules__AGENTS\.md\.bak\.\d{8}-\d{6}/.test(f));
+    const mcpBaks = fs.readdirSync(expectedBackupDir).filter((f) => /^mcp_config\.json\.bak\.\d{8}-\d{6}/.test(f));
+    const rulesBaks = fs.readdirSync(expectedBackupDir).filter((f) => /^rules__AGENTS\.md\.bak\.\d{8}-\d{6}/.test(f));
     assert.equal(mcpBaks.length, 1);
     assert.equal(rulesBaks.length, 1);
-    assert.equal(fs.readFileSync(path.join(backupDir, mcpBaks[0]), 'utf8'), '{"old":true}\n');
-    assert.equal(fs.readFileSync(path.join(backupDir, rulesBaks[0]), 'utf8'), '# old user rules\n');
+    assert.equal(fs.readFileSync(path.join(expectedBackupDir, mcpBaks[0]), 'utf8'), '{"old":true}\n');
+    assert.equal(fs.readFileSync(path.join(expectedBackupDir, rulesBaks[0]), 'utf8'), '# old user rules\n');
     assert.equal(fs.readdirSync(path.join(destDir, 'rules')).length, 1);
 
-    // 连续同秒再更新一次，备份应加 -1 后缀而不是覆盖旧备份
+    // 连续再更新一次生成 -1 备份
     const updateRes2 = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io);
     assert.equal(updateRes2.ok, true);
-    const mcpBaksAfter = fs.readdirSync(backupDir).filter((f) => /^mcp_config\.json\.bak\.\d{8}-\d{6}/.test(f));
-    assert.equal(mcpBaksAfter.length, 2);
+    assert.equal(
+      fs.readdirSync(expectedBackupDir).filter((f) => /^mcp_config\.json\.bak\.\d{8}-\d{6}/.test(f)).length,
+      2
+    );
+
+    // 干净卸载应移除 .cat-emoji-backups 并设置 removedBackupDir
+    const uninstallRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--uninstall'], io);
+    assert.equal(uninstallRes.ok, true);
+    assert.equal(uninstallRes.removedBackupDir, expectedBackupDir);
+    assert.equal(fs.existsSync(expectedBackupDir), false);
+    assert.equal(fs.existsSync(destDir), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('plugin 自我覆盖防护：source === dest（含大小写变体）时拒绝执行', () => {
+test('M-09 升级安装清理未改动的旧版残留文件，保留已修改的旧版文件，且 --dry-run 不删文件', () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const srcDir = createFakeSourceRepo(tmp);
+    const destDir = path.join(tmp, 'installed-upgrade');
+    const { io } = makeSilentIo();
+
+    const oldUnmodified = 'src/old.mjs';
+    const oldModified = 'src/custom.mjs';
+    const oldUnmodifiedDir = 'legacy/obsolete.mjs';
+    const oldContent = '// old v1\n';
+    const modifiedOrig = '// old custom orig\n';
+    const modifiedUser = '// user edited custom\n';
+
+    writeText(path.join(destDir, oldUnmodified), oldContent);
+    writeText(path.join(destDir, oldModified), modifiedUser);
+    writeText(path.join(destDir, oldUnmodifiedDir), oldContent);
+    writeText(
+      path.join(destDir, MANIFEST_FILENAME),
+      JSON.stringify({
+        schemaVersion: 1,
+        files: {
+          [oldUnmodified]: sha256Buffer(oldContent),
+          [oldModified]: sha256Buffer(modifiedOrig),
+          [oldUnmodifiedDir]: sha256Buffer(oldContent),
+        },
+      }, null, 2)
+    );
+
+    // --dry-run 报告但不删
+    const dryRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--dry-run'], io);
+    assert.equal(dryRes.ok, true);
+    assert.ok(dryRes.removedObsolete.includes(oldUnmodified));
+    assert.ok(dryRes.removedObsolete.includes(oldUnmodifiedDir));
+    assert.ok(dryRes.keptObsolete.some((x) => x.rel === oldModified));
+    assert.equal(fs.existsSync(path.join(destDir, oldUnmodified)), true);
+    assert.equal(fs.existsSync(path.join(destDir, oldUnmodifiedDir)), true);
+
+    // 真实升级安装
+    const upRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io);
+    assert.equal(upRes.ok, true);
+    assert.ok(upRes.removedObsolete.includes(oldUnmodified));
+    assert.ok(upRes.removedObsolete.includes(oldUnmodifiedDir));
+    assert.ok(upRes.keptObsolete.some((x) => x.rel === oldModified));
+
+    assert.equal(fs.existsSync(path.join(destDir, oldUnmodified)), false);
+    assert.equal(fs.existsSync(path.join(destDir, oldUnmodifiedDir)), false);
+    assert.equal(fs.existsSync(path.join(destDir, 'legacy')), false, '空的 legacy/ 应被清理');
+    assert.equal(fs.existsSync(path.join(destDir, oldModified)), true);
+    assert.equal(fs.readFileSync(path.join(destDir, oldModified), 'utf8'), modifiedUser);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('syncRulesFile 与 --check / --uninstall 动态规则区往返兼容', async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const srcDir = createFakeSourceRepo(tmp);
+    const destDir = path.join(tmp, 'installed-sync');
+    const { io } = makeSilentIo();
+
+    assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io).ok, true);
+
+    const installedRules = path.join(destDir, 'rules', 'AGENTS.md');
+    const syncRes = await syncRulesFile(installedRules, {
+      frequency: 'mood',
+      packs: [{ id: 'demo', name: '演示套系', count: 2 }],
+      catalog: [
+        { id: 'c1', pack: 'demo', caption: '贴贴', mood: '开心', sizeBytes: 100 },
+        { id: 'c2', pack: 'demo', caption: '晚安', mood: '睡觉', sizeBytes: 120 },
+      ],
+    });
+    assert.equal(syncRes.skipped, false);
+
+    const checkRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--check'], io);
+    assert.equal(checkRes.ok, true);
+    assert.equal(checkRes.errors.length, 0);
+
+    const uninstallRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--uninstall'], io);
+    assert.equal(uninstallRes.ok, true);
+    assert.equal(uninstallRes.kept.length, 0);
+    assert.equal(uninstallRes.manifestRemoved, true);
+    assert.equal(fs.existsSync(destDir), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-02 plugin 自我覆盖防护：source === dest（含 win32 与 darwin 大小写变体）时拒绝执行', () => {
   const tmp = makeTempWorkspace();
   try {
     const srcDir = createFakeSourceRepo(tmp);
@@ -245,7 +366,7 @@ test('plugin 自我覆盖防护：source === dest（含大小写变体）时拒�
     assert.equal(resSame.ok, false);
     assert.ok(resSame.errors.some((e) => e.includes('自我覆盖')));
 
-    if (process.platform === 'win32') {
+    if (process.platform === 'win32' || process.platform === 'darwin') {
       const altCase = srcDir === srcDir.toUpperCase() ? srcDir.toLowerCase() : srcDir.toUpperCase();
       const resCase = runCli(['--target', 'plugin', '--source', srcDir, '--dest', altCase], io);
       assert.equal(resCase.ok, false);
@@ -256,7 +377,6 @@ test('plugin 自我覆盖防护：source === dest（含大小写变体）时拒�
     assert.equal(resUninstallSelf.ok, false);
     assert.ok(resUninstallSelf.errors.some((e) => e.includes('误删源仓库')));
 
-    // 源目录文件完好无损
     assert.equal(fs.existsSync(path.join(srcDir, 'mcp_config.json')), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -272,7 +392,6 @@ test('plugin 修改文件后 --check 检出哈希不一致，--uninstall 保留�
 
     assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir], io).ok, true);
 
-    // 用户手工修改 rules/AGENTS.md
     const modifiedPath = path.join(destDir, 'rules', 'AGENTS.md');
     writeText(modifiedPath, '# user customized rules\n');
 
@@ -280,23 +399,19 @@ test('plugin 修改文件后 --check 检出哈希不一致，--uninstall 保留�
     assert.equal(checkRes.ok, false);
     assert.ok(checkRes.errors.some((e) => e.includes('rules/AGENTS.md') && e.includes('哈希不一致')));
 
-    // 执行安全卸载
     const uninstallRes = runCli(['--target', 'plugin', '--source', srcDir, '--dest', destDir, '--uninstall'], io);
     assert.equal(uninstallRes.ok, true);
     assert.equal(uninstallRes.kept.length, 1);
     assert.equal(uninstallRes.kept[0].rel, 'rules/AGENTS.md');
     assert.equal(uninstallRes.manifestRemoved, false);
 
-    // 修改过的文件与清单必须保留
     assert.equal(fs.existsSync(modifiedPath), true);
     assert.equal(fs.readFileSync(modifiedPath, 'utf8'), '# user customized rules\n');
     assert.equal(fs.existsSync(path.join(destDir, MANIFEST_FILENAME)), true);
 
-    // 未改动的文件及已空目录必须被清理
     assert.equal(fs.existsSync(path.join(destDir, 'mcp_config.json')), false);
     assert.equal(fs.existsSync(path.join(destDir, 'dist')), false);
 
-    // 仅动态区被运行时同步修改后，卸载仍应连清单与空目标目录一并移除
     const cleanDest = path.join(tmp, 'clean-plugin');
     assert.equal(runCli(['--target', 'plugin', '--source', srcDir, '--dest', cleanDest], io).ok, true);
     writeText(
@@ -322,7 +437,6 @@ test('rules 模式保留其他规则、生成时间戳备份、--check 通过、
     writeText(rulesFile, `${header}${footer}`);
     const { io } = makeSilentIo();
 
-    // 追加安装
     const installRes = runCli(['--target', 'rules', '--rules-file', rulesFile], io);
     assert.equal(installRes.ok, true);
     assert.equal(installRes.mode, 'appended');
@@ -336,18 +450,15 @@ test('rules 模式保留其他规则、生成时间戳备份、--check 通过、
     assert.ok(afterInstall.includes(RULES_START_MARKER));
     assert.ok(afterInstall.includes(RULES_END_MARKER));
 
-    // --check 通过
     const checkRes = runCli(['--target', 'rules', '--rules-file', rulesFile, '--check'], io);
     assert.equal(checkRes.ok, true);
 
-    // 幂等再安装一次，标记区只出现一次
     const secondInstall = runCli(['--target', 'rules', '--rules-file', rulesFile], io);
     assert.equal(secondInstall.ok, true);
     const afterSecond = fs.readFileSync(rulesFile, 'utf8');
     assert.equal(afterSecond.split(RULES_START_MARKER).length - 1, 1);
     assert.equal(afterSecond.split(RULES_END_MARKER).length - 1, 1);
 
-    // 卸载精准剥离（先在中间插入标记区验证前后规则都完整保留）
     const wrapped = `${header}\n${RULES_START_MARKER}\n旧内容\n${RULES_END_MARKER}\n${footer}`;
     writeText(rulesFile, wrapped);
     const uninstallRes = runCli(['--target', 'rules', '--rules-file', rulesFile, '--uninstall'], io);
@@ -364,7 +475,6 @@ test('rules 模式保留其他规则、生成时间戳备份、--check 通过、
     assert.ok(afterUninstall.includes('# 末尾规则'));
     assert.ok(afterUninstall.includes('- 认真写测试。'));
 
-    // 卸载后再 --check 应失败
     const checkAfter = runCli(['--target', 'rules', '--rules-file', rulesFile, '--check'], io);
     assert.equal(checkAfter.ok, false);
   } finally {
@@ -381,18 +491,15 @@ test('rules 模式 AGENTS.override.md 冲突检测（默认报错）与 --allow-
     writeText(overrideFile, '# Override rules\n');
     const { io } = makeSilentIo();
 
-    // 默认应报错且不改动 AGENTS.md
     const blocked = runCli(['--target', 'rules', '--rules-file', rulesFile], io);
     assert.equal(blocked.ok, false);
     assert.ok(blocked.errors.some((e) => e.includes('AGENTS.override.md')));
     assert.equal(fs.readFileSync(rulesFile, 'utf8'), '# Base rules\n');
 
-    // --allow-override 应放行
     const allowed = runCli(['--target', 'rules', '--rules-file', rulesFile, '--allow-override'], io);
     assert.equal(allowed.ok, true);
     assert.ok(fs.readFileSync(rulesFile, 'utf8').includes(RULES_START_MARKER));
 
-    // 目标本身就是 AGENTS.override.md 时无需 --allow-override
     const directOverride = runCli(['--target', 'rules', '--rules-file', overrideFile], io);
     assert.equal(directOverride.ok, true);
     assert.ok(fs.readFileSync(overrideFile, 'utf8').includes(RULES_START_MARKER));

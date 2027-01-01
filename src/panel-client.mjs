@@ -1,5 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import {
+  isSafeImageDataUri,
+  isAnimatedImageBytes,
   escapeHtml,
   formatEmojiToken,
   extractResultText,
@@ -13,7 +15,7 @@ import {
   createImageLoader,
 } from "./client-shared.mjs";
 
-const app = new App({ name: "CatEmojiPanel", version: "1.17.0" }, {}, { autoResize: false });
+const app = new App({ name: "CatEmojiPanel", version: "1.18.0" }, {}, { autoResize: false });
 const rootEl = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 
@@ -456,6 +458,7 @@ async function handleSaveRepoDir() {
 function openEditModal(id) {
   const item = state.byId.get(id);
   if (!item || !refs) return;
+  if (!refs.importModal.hidden) closeImportModal();
   state.lastFocusedBeforeEdit = document.activeElement;
   state.editingId = id;
   refs.editTitle.textContent = `编辑：${item.caption || item.id}`;
@@ -515,14 +518,23 @@ async function fileToCompressedDraft(file) {
   const originalSize = file.size;
   const origName = file.name || "emoji.png";
   const isGif = file.type === "image/gif" || /\.gif$/i.test(origName);
+  let isAnimated = isGif;
+  if (!isAnimated && typeof file.slice === "function") {
+    try {
+      const headBuf = await file.slice(0, 65536).arrayBuffer();
+      isAnimated = isAnimatedImageBytes(new Uint8Array(headBuf));
+    } catch {
+      // 读取文件头失败时按静态图继续处理
+    }
+  }
   const MAX_RAW_UPLOAD_BYTES = 15 * 1024 * 1024;
   const MAX_GIF_UPLOAD_BYTES = 720 * 1024;
 
   if (originalSize > MAX_RAW_UPLOAD_BYTES) {
     throw new Error(`图片文件过大（${(originalSize / (1024 * 1024)).toFixed(1)} MiB），请选择 ≤ 15 MiB 的图片`);
   }
-  if (isGif && originalSize > MAX_GIF_UPLOAD_BYTES) {
-    throw new Error(`GIF 动图体积过大（${formatByteSize(originalSize)}），需 ≤ 720 KiB 才能导入`);
+  if (isAnimated && originalSize > MAX_GIF_UPLOAD_BYTES) {
+    throw new Error(`动图（GIF/APNG/动态WebP）体积过大（${formatByteSize(originalSize)}），需 ≤ 720 KiB 才能导入`);
   }
 
   const readAsDataUrl = (blob) =>
@@ -533,13 +545,16 @@ async function fileToCompressedDraft(file) {
       reader.readAsDataURL(blob);
     });
 
-  if (isGif) {
+  if (isAnimated) {
     const dataUrl = await readAsDataUrl(file);
+    if (!isSafeImageDataUri(dataUrl)) {
+      throw new Error("不支持的图片数据格式，仅支持 PNG、JPEG、WebP、GIF");
+    }
     return {
       dataBase64: dataUrl,
       previewUrl: dataUrl,
       fileName: origName,
-      infoText: `${origName} · GIF ${formatByteSize(originalSize)}`,
+      infoText: `${origName} · ${isGif ? "GIF" : "动图"} ${formatByteSize(originalSize)}`,
     };
   }
 
@@ -594,6 +609,9 @@ async function fileToCompressedDraft(file) {
     };
   } catch {
     const dataUrl = await readAsDataUrl(file);
+    if (!isSafeImageDataUri(dataUrl)) {
+      throw new Error("不支持的图片数据格式，仅支持 PNG、JPEG、WebP、GIF");
+    }
     return {
       dataBase64: dataUrl,
       previewUrl: dataUrl,
@@ -626,15 +644,21 @@ function renderImportPackOptions() {
   refs.importNewPackBox.hidden = !isNew;
 }
 
-function openImportModal() {
-  if (!refs) return;
-  state.lastFocusedBeforeImport = document.activeElement;
-  state.importOpen = true;
+function clearImportDraft() {
   state.importDraft = null;
+  if (!refs) return;
   refs.importFile.value = "";
-  refs.importPreviewRow.hidden = true;
   refs.importThumb.src = "";
   refs.importMeta.textContent = "";
+  refs.importPreviewRow.hidden = true;
+}
+
+function openImportModal() {
+  if (!refs) return;
+  if (!refs.editModal.hidden) closeEditModal();
+  state.lastFocusedBeforeImport = document.activeElement;
+  state.importOpen = true;
+  clearImportDraft();
   refs.importSourcePath.value = "";
   refs.importCaption.value = "";
   refs.importMood.value = "";
@@ -665,9 +689,14 @@ async function handleImportFileSelected() {
   try {
     const draft = await fileToCompressedDraft(file);
     state.importDraft = draft;
-    refs.importThumb.src = draft.previewUrl;
+    if (isSafeImageDataUri(draft.previewUrl)) {
+      refs.importThumb.src = draft.previewUrl;
+    } else {
+      refs.importThumb.removeAttribute("src");
+    }
     refs.importMeta.textContent = draft.infoText;
     refs.importPreviewRow.hidden = false;
+    refs.importSourcePath.value = "";
     if (!refs.importCaption.value.trim()) {
       refs.importCaption.value = (file.name || "").replace(/\.[^.]+$/, "").trim();
     }
@@ -829,6 +858,7 @@ function mountShell() {
           <div class="import-preview-row" id="import-preview-row" hidden>
             <img id="import-thumb" class="import-thumb" alt="导入预览" />
             <div class="import-meta" id="import-meta"></div>
+            <button type="button" class="ce-pill" id="btn-clear-import-file">清除</button>
           </div>
         </div>
         <div class="edit-field">
@@ -897,6 +927,7 @@ function mountShell() {
     importPreviewRow: $("import-preview-row"),
     importThumb: $("import-thumb"),
     importMeta: $("import-meta"),
+    btnClearImportFile: $("btn-clear-import-file"),
     importSourcePath: $("import-source-path"),
     importPack: $("import-pack"),
     importNewPackBox: $("import-new-pack-box"),
@@ -917,6 +948,10 @@ function mountShell() {
   refs.btnImportCancel.addEventListener("click", closeImportModal);
   refs.btnPickImportFile.addEventListener("click", () => refs.importFile.click());
   refs.importFile.addEventListener("change", () => void handleImportFileSelected());
+  refs.btnClearImportFile.addEventListener("click", clearImportDraft);
+  refs.importSourcePath.addEventListener("input", () => {
+    if (refs.importSourcePath.value.trim() && state.importDraft) clearImportDraft();
+  });
   refs.importPack.addEventListener("change", () => {
     refs.importNewPackBox.hidden = refs.importPack.value !== "__new__";
   });
@@ -980,6 +1015,17 @@ function mountShell() {
       if (item) void handleSendEmoji(item);
     }
   });
+  refs.gridContainer.addEventListener(
+    "error",
+    (ev) => {
+      const target = ev.target;
+      if (target && target.tagName === "IMG") {
+        const imgId = target.getAttribute("data-img-id");
+        if (imgId) loader.markFailed(imgId);
+      }
+    },
+    true
+  );
 
   refs.editBackdrop.addEventListener("click", closeEditModal);
   refs.btnEditCancel.addEventListener("click", closeEditModal);
@@ -994,6 +1040,33 @@ function mountShell() {
     if (ev.key === "Escape") {
       if (!refs.importModal.hidden) closeImportModal();
       else if (!refs.editModal.hidden) closeEditModal();
+      return;
+    }
+    if (ev.key === "Tab") {
+      const activeDialog = !refs.importModal.hidden
+        ? refs.importModal.querySelector(".edit-dialog")
+        : !refs.editModal.hidden
+          ? refs.editModal.querySelector(".edit-dialog")
+          : null;
+      if (!activeDialog) return;
+      const focusable = Array.from(
+        activeDialog.querySelectorAll(
+          'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => !el.closest("[hidden]") && el.offsetParent !== null);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (ev.shiftKey) {
+        if (active === first || !activeDialog.contains(active)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !activeDialog.contains(active)) {
+        ev.preventDefault();
+        first.focus();
+      }
     }
   });
   // 跨视图（global <-> aux_pane）切回时静默同步最新频率/收藏/目录（修复 P1-8）

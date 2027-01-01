@@ -13,7 +13,7 @@ import {
   createImageLoader,
 } from "./client-shared.mjs";
 
-const app = new App({ name: "CatEmojiInline", version: "1.17.0" }, {});
+const app = new App({ name: "CatEmojiInline", version: "1.18.0" }, {});
 const rootEl = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 
@@ -97,6 +97,7 @@ function renderStickerArea() {
   if (!hasEmoji) {
     state.pickerOpen = false;
     refs.drawer.hidden = true;
+    refs.toggleBtn.setAttribute("aria-expanded", "false");
   }
 }
 
@@ -211,7 +212,13 @@ async function loadCatalog(silent = false) {
     state.catalogLoaded = true;
     loader.pruneToCatalog(byId);
     loader.hydrateImages(sc?.initialImages);
-    refs.search.hidden = state.catalog.length <= 9;
+    if (state.catalog.length <= 9) {
+      refs.search.hidden = true;
+      state.search = "";
+      refs.search.value = "";
+    } else {
+      refs.search.hidden = false;
+    }
     renderTabs();
     renderPacks();
     renderMiniGrid();
@@ -369,6 +376,28 @@ function mountShell() {
       const item = state.byId.get(sendBtn.getAttribute("data-send-id"));
       if (item) void sendReplyEmoji(item);
     }
+  });
+  refs.miniGrid.addEventListener(
+    "error",
+    (ev) => {
+      const target = ev.target;
+      if (target && target.tagName === "IMG") {
+        const imgId = target.getAttribute("data-img-id");
+        if (imgId) loader.markFailed(imgId);
+      }
+    },
+    true
+  );
+  refs.stickerImg.addEventListener("error", () => {
+    if (state.loading || !state.emoji) return;
+    state.error = "表情包图片已损坏或无法解码";
+    refs.stickerBox.hidden = true;
+    refs.actionRow.hidden = true;
+    state.pickerOpen = false;
+    refs.drawer.hidden = true;
+    refs.toggleBtn.setAttribute("aria-expanded", "false");
+    refs.error.textContent = state.error;
+    refs.error.hidden = false;
   });
 }
 

@@ -252,7 +252,7 @@ select.ce-input { font-size: 16px; }
 `;
 
 function wrapHtml(pageCss, js) {
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>PurrMeme</title><style>${minifyCss(BASE_CSS + pageCss)}</style></head><body><div id="root"></div><script type="module">${js}</script></body></html>`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';" /><title>PurrMeme</title><style>${minifyCss(BASE_CSS + pageCss)}</style></head><body><div id="root"></div><script type="module">${js}</script></body></html>`;
 }
 
 async function bundleServer() {

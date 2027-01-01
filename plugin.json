@@ -1,7 +1,7 @@
 {
   "name": "cat-emoji",
   "displayName": "PurrMeme",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "logo": "assets/logo.png",
   "description": "猫猫本地多套系表情包仓库与双向斗图插件：零视觉读图、按频率动态同步规则、先发表情包再回复，支持侧边栏挑选、搜索、编辑标签、切换仓库与高频防重复。",
   "suggestedPrompts": [
